@@ -444,6 +444,33 @@ export async function getTimetable(termId?: string): Promise<TimetableEntry[]> {
   return filtered;
 }
 
+export function subscribeTimetable(
+  callback: (entries: TimetableEntry[]) => void,
+  termId?: string
+) {
+  if (!db) {
+    const local = getLocal<TimetableEntry[]>(STORAGE_KEYS.TIMETABLE, INITIAL_TIMETABLE);
+    callback(termId ? local.filter((t) => !t.termId || t.termId === termId) : local);
+    return () => {};
+  }
+  const q = termId
+    ? query(collection(db, "timetables"), where("termId", "==", termId))
+    : collection(db, "timetables");
+  return onSnapshot(
+    q,
+    (snapshot) => {
+      if (!snapshot.empty && snapshot.size >= 50) {
+        const list = snapshot.docs.map((d) => d.data() as TimetableEntry);
+        setLocal(STORAGE_KEYS.TIMETABLE, list);
+        callback(list);
+      }
+    },
+    (error) => {
+      console.warn("Firestore timetable subscription error:", error);
+    }
+  );
+}
+
 export async function saveTimetable(entries: TimetableEntry[]): Promise<void> {
   if (db) {
     for (let i = 0; i < entries.length; i += 400) {
@@ -1347,46 +1374,88 @@ export async function resetToSampleData(): Promise<void> {
   setLocal(STORAGE_KEYS.DEPT_PINS, DEFAULT_DEPARTMENT_PINS);
 }
 
-// Sync all local master data to Cloud Firestore
+// Safely seed ONLY missing master records to Cloud Firestore (NEVER overwrites live edited timetables, PINs, or school profile!)
 export async function syncAllToFirestore(): Promise<{ success: boolean; message: string }> {
   if (!db) {
     throw new Error("ระบบ Firebase ยังไม่ได้เชื่อมต่อ กรุณาตรวจสอบการตั้งค่าในไฟล์ .env.local");
   }
 
-  // 1. Terms
+  let addedTerms = 0;
+  let addedRooms = 0;
+  let addedTeachers = 0;
+  let addedSubjects = 0;
+  let addedTimetable = 0;
+
+  // 1. Terms (only add missing)
+  const existingTermsSnap = await getDocs(collection(db, "academic_terms"));
+  const existingTermIds = new Set(existingTermsSnap.docs.map((d) => d.id));
   for (const term of INITIAL_TERMS) {
-    await setDoc(doc(db, "academic_terms", term.id), term);
+    if (!existingTermIds.has(term.id)) {
+      await setDoc(doc(db, "academic_terms", term.id), term);
+      addedTerms++;
+    }
   }
 
-  // 2. Classrooms
-  const clsBatch = writeBatch(db);
-  INITIAL_CLASSROOMS.forEach((c) => clsBatch.set(doc(db!, "classrooms", c.id), c));
-  await clsBatch.commit();
-
-  // 3. Teachers
-  const tchBatch = writeBatch(db);
-  INITIAL_TEACHERS.forEach((t) => tchBatch.set(doc(db!, "teachers", t.id), t));
-  await tchBatch.commit();
-
-  // 4. Subjects
-  const sbjBatch = writeBatch(db);
-  INITIAL_SUBJECTS.forEach((s) => sbjBatch.set(doc(db!, "subjects", s.id), s));
-  await sbjBatch.commit();
-
-  // 5. School Profile
-  await setDoc(doc(db, "school_profile", "default"), DEFAULT_SCHOOL_PROFILE);
-
-  // 6. Timetable (Chunked by 400 for Firestore limit)
-  for (let i = 0; i < INITIAL_TIMETABLE.length; i += 400) {
-    const chunk = INITIAL_TIMETABLE.slice(i, i + 400);
-    const ttBatch = writeBatch(db);
-    chunk.forEach((tt) => ttBatch.set(doc(db!, "timetables", tt.id), tt));
-    await ttBatch.commit();
+  // 2. Classrooms (only add missing — preserves custom PINs!)
+  const existingClsSnap = await getDocs(collection(db, "classrooms"));
+  const existingClsIds = new Set(existingClsSnap.docs.map((d) => d.id));
+  const missingClassrooms = INITIAL_CLASSROOMS.filter((c) => !existingClsIds.has(c.id));
+  if (missingClassrooms.length > 0) {
+    const clsBatch = writeBatch(db);
+    missingClassrooms.forEach((c) => clsBatch.set(doc(db!, "classrooms", c.id), c));
+    await clsBatch.commit();
+    addedRooms = missingClassrooms.length;
   }
 
+  // 3. Teachers (only add missing — preserves edited teacher names/departments!)
+  const existingTchSnap = await getDocs(collection(db, "teachers"));
+  const existingTchIds = new Set(existingTchSnap.docs.map((d) => d.id));
+  const missingTeachers = INITIAL_TEACHERS.filter((t) => !existingTchIds.has(t.id));
+  for (let i = 0; i < missingTeachers.length; i += 400) {
+    const chunk = missingTeachers.slice(i, i + 400);
+    const tchBatch = writeBatch(db);
+    chunk.forEach((t) => tchBatch.set(doc(db!, "teachers", t.id), t));
+    await tchBatch.commit();
+  }
+  addedTeachers = missingTeachers.length;
+
+  // 4. Subjects (only add missing — preserves edited subject names/codes!)
+  const existingSbjSnap = await getDocs(collection(db, "subjects"));
+  const existingSbjIds = new Set(existingSbjSnap.docs.map((d) => d.id));
+  const missingSubjects = INITIAL_SUBJECTS.filter((s) => !existingSbjIds.has(s.id));
+  for (let i = 0; i < missingSubjects.length; i += 400) {
+    const chunk = missingSubjects.slice(i, i + 400);
+    const sbjBatch = writeBatch(db);
+    chunk.forEach((s) => sbjBatch.set(doc(db!, "subjects", s.id), s));
+    await sbjBatch.commit();
+  }
+  addedSubjects = missingSubjects.length;
+
+  // 5. School Profile (only seed if not created yet — preserves signers, trackingStartDate, lastBackupAt!)
+  const existingProfile = await getDoc(doc(db, "school_profile", "default"));
+  if (!existingProfile.exists()) {
+    await setDoc(doc(db, "school_profile", "default"), DEFAULT_SCHOOL_PROFILE);
+  }
+
+  // 6. Timetable — ONLY seed if Firestore has fewer than 50 entries (NEVER overwrites live updated timetables!)
+  const existingTtSnap = await getDocs(collection(db, "timetables"));
+  if (existingTtSnap.size < 50) {
+    for (let i = 0; i < INITIAL_TIMETABLE.length; i += 400) {
+      const chunk = INITIAL_TIMETABLE.slice(i, i + 400);
+      const ttBatch = writeBatch(db);
+      chunk.forEach((tt) => ttBatch.set(doc(db!, "timetables", tt.id), tt));
+      await ttBatch.commit();
+    }
+    addedTimetable = INITIAL_TIMETABLE.length;
+  }
+
+  const totalAdded = addedTerms + addedRooms + addedTeachers + addedSubjects + addedTimetable;
   return {
     success: true,
-    message: `ซิงก์ข้อมูลหลักขึ้น Firebase Firestore สำเร็จเรียบร้อยแล้ว (ครู ${INITIAL_TEACHERS.length} ท่าน, ${INITIAL_CLASSROOMS.length} ห้องเรียน, รายวิชา ${INITIAL_SUBJECTS.length} วิชา, ตารางสอน ${INITIAL_TIMETABLE.length} คาบ)`,
+    message:
+      totalAdded > 0
+        ? `ตรวจสอบและเติมข้อมูลที่ขาดขึ้น Firebase สำเร็จ (เพิ่มครู ${addedTeachers}, ห้อง ${addedRooms}, วิชา ${addedSubjects}, ตารางสอน ${addedTimetable}) โดยไม่ทับข้อมูลที่แก้ไขไว้`
+        : `ข้อมูลหลักและตารางสอนบน Firebase ครบถ้วนอยู่แล้ว (${existingTtSnap.size} คาบ) — คงข้อมูลล่าสุดไว้ทั้งหมดโดยไม่เขียนทับ`,
   };
 }
 

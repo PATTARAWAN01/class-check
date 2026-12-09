@@ -30,6 +30,7 @@ import {
   getActiveTerm,
   getPeriodSettings,
   getTimetable,
+  subscribeTimetable,
   getTeachers,
   getSubjects,
   addAttendanceLog,
@@ -332,7 +333,30 @@ export default function StudentCheckPage() {
     init();
   }, []);
 
-  // Real-time online synchronization of attendance logs & substitute assignments
+  // Real-time online synchronization of timetable, attendance logs & substitute assignments
+  useEffect(() => {
+    const unsubscribeTT = subscribeTimetable((liveTT) => {
+      setTimetables(liveTT);
+    }, activeTerm?.id);
+    return () => unsubscribeTT();
+  }, [activeTerm?.id]);
+
+  // Re-sync currently selected period automatically when live timetable updates (if user hasn't picked status yet)
+  useEffect(() => {
+    if (isRoomAuthenticated && selectedRoomId && timetables.length > 0 && !editingRecord && !status) {
+      syncWithTimetable(
+        selectedRoomId,
+        checkDate,
+        periodStart,
+        timetables,
+        subjects,
+        teachers,
+        substitutes
+      );
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [timetables]);
+
   useEffect(() => {
     const unsubscribeSubs = subscribeSubstituteAssignments((liveSubs) => {
       setSubstitutes(liveSubs);

@@ -30,6 +30,7 @@ import {
   getSubstituteAssignments,
   subscribeSubstituteAssignments,
   getTimetable,
+  subscribeTimetable,
   getSchoolHolidays,
 } from "@/lib/storage";
 import { exportAttendanceToExcel } from "@/lib/excel";
@@ -108,16 +109,20 @@ export default function StatisticsPage() {
     }
     init();
 
-    // Subscribe to attendance & substitute assignments real-time
+    // Subscribe to attendance, substitute assignments & timetable real-time
     const unsubscribe = subscribeAttendance((records) => {
       setAllAttendance(records);
     });
     const unsubscribeSubs = subscribeSubstituteAssignments((subRecords) => {
       setSubstitutes(subRecords);
     });
+    const unsubscribeTT = subscribeTimetable((liveTT) => {
+      setTimetable(liveTT);
+    });
     return () => {
       unsubscribe();
       unsubscribeSubs();
+      unsubscribeTT();
     };
   }, []);
 
