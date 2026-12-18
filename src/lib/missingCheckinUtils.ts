@@ -22,6 +22,7 @@ export interface RoomDailyMissingStatus {
   checkedCount: number;
   missingPeriods: MissingPeriodDetail[];
   isComplete: boolean;
+  roomHoliday?: SchoolHoliday | null;
 }
 
 export interface DailyMissingSummary {
@@ -30,6 +31,7 @@ export interface DailyMissingSummary {
   isWeekend: boolean;
   fullDayHoliday: SchoolHoliday | null;
   partialHolidays: SchoolHoliday[];
+  roomSpecificHolidays: SchoolHoliday[];
   rooms: RoomDailyMissingStatus[];
   completeRooms: number;
   incompleteRooms: number;
@@ -60,19 +62,49 @@ export function getDayOfWeekThai(dateStr: string): number {
   return new Date(`${dateStr}T12:00:00+07:00`).getDay();
 }
 
+export function isSchoolWideHoliday(h: SchoolHoliday): boolean {
+  return !h.classroomIds || h.classroomIds.length === 0;
+}
+
+export function holidayAppliesToClassroom(
+  h: SchoolHoliday,
+  classroomId?: string,
+  gradeRoom?: string
+): boolean {
+  if (isSchoolWideHoliday(h)) return true;
+  if (!classroomId && !gradeRoom) return false;
+  return Boolean(
+    (classroomId && h.classroomIds!.includes(classroomId)) ||
+      (gradeRoom && h.classroomIds!.includes(gradeRoom))
+  );
+}
+
 export function isDateFullHoliday(
   holidays: SchoolHoliday[],
-  dateStr: string
+  dateStr: string,
+  classroomId?: string,
+  gradeRoom?: string
 ): SchoolHoliday | null {
-  return holidays.find((h) => h.date === dateStr && h.scope === "all_day") || null;
+  return (
+    holidays.find(
+      (h) =>
+        h.date === dateStr &&
+        h.scope === "all_day" &&
+        (classroomId || gradeRoom
+          ? holidayAppliesToClassroom(h, classroomId, gradeRoom)
+          : isSchoolWideHoliday(h))
+    ) || null
+  );
 }
 
 export function getHolidayForDatePeriod(
   holidays: SchoolHoliday[],
   dateStr: string,
-  period?: number
+  period?: number,
+  classroomId?: string,
+  gradeRoom?: string
 ): SchoolHoliday | null {
-  const full = isDateFullHoliday(holidays, dateStr);
+  const full = isDateFullHoliday(holidays, dateStr, classroomId, gradeRoom);
   if (full) return full;
   if (typeof period === "number") {
     return (
@@ -81,7 +113,10 @@ export function getHolidayForDatePeriod(
           h.date === dateStr &&
           h.scope === "periods" &&
           Array.isArray(h.periods) &&
-          h.periods.includes(period)
+          h.periods.includes(period) &&
+          (classroomId || gradeRoom
+            ? holidayAppliesToClassroom(h, classroomId, gradeRoom)
+            : isSchoolWideHoliday(h))
       ) || null
     );
   }
@@ -119,7 +154,7 @@ export function getExpectedPeriodsForRoomOnDate(params: {
 
   const dayOfWeek = getDayOfWeekThai(dateStr);
   if (dayOfWeek === 0 || dayOfWeek === 6) return [];
-  if (isDateFullHoliday(holidays, dateStr)) return [];
+  if (isDateFullHoliday(holidays, dateStr, classroom.id, classroom.gradeRoom)) return [];
 
   const todayStr = params.todayStr || getThaiDateString();
   const isToday = dateStr === todayStr;
@@ -138,8 +173,8 @@ export function getExpectedPeriodsForRoomOnDate(params: {
   const expected: MissingPeriodDetail[] = [];
 
   for (let p = 1; p <= maxPeriod; p++) {
-    // Skip cancelled period holiday
-    if (getHolidayForDatePeriod(holidays, dateStr, p)) continue;
+    // Skip cancelled period holiday (school-wide or for this specific classroom)
+    if (getHolidayForDatePeriod(holidays, dateStr, p, classroom.id, classroom.gradeRoom)) continue;
 
     // For today, only check periods that have already started
     if (isToday && onlyElapsedToday) {
@@ -210,7 +245,10 @@ export function computeDailyMissingSummary(params: {
   const isWeekend = dayOfWeek === 0 || dayOfWeek === 6;
   const fullDayHoliday = isDateFullHoliday(holidays, dateStr);
   const partialHolidays = holidays.filter(
-    (h) => h.date === dateStr && h.scope === "periods"
+    (h) => h.date === dateStr && h.scope === "periods" && isSchoolWideHoliday(h)
+  );
+  const roomSpecificHolidays = holidays.filter(
+    (h) => h.date === dateStr && !isSchoolWideHoliday(h)
   );
 
   const sortedRooms = [...classrooms].sort(
@@ -224,6 +262,7 @@ export function computeDailyMissingSummary(params: {
       isWeekend,
       fullDayHoliday,
       partialHolidays,
+      roomSpecificHolidays,
       rooms: [],
       completeRooms: 0,
       incompleteRooms: 0,
@@ -241,6 +280,11 @@ export function computeDailyMissingSummary(params: {
   let totalMissingPeriods = 0;
 
   for (const classroom of sortedRooms) {
+    const roomHol =
+      roomSpecificHolidays.find((h) =>
+        holidayAppliesToClassroom(h, classroom.id, classroom.gradeRoom)
+      ) || null;
+
     const expected = getExpectedPeriodsForRoomOnDate({
       classroom,
       dateStr,
@@ -274,6 +318,7 @@ export function computeDailyMissingSummary(params: {
       checkedCount,
       missingPeriods,
       isComplete,
+      roomHoliday: roomHol,
     });
   }
 
@@ -283,6 +328,7 @@ export function computeDailyMissingSummary(params: {
     isWeekend,
     fullDayHoliday,
     partialHolidays,
+    roomSpecificHolidays,
     rooms,
     completeRooms,
     incompleteRooms,
@@ -351,7 +397,11 @@ export function computeRoomMissingHistory(params: {
     const dateStr = `${y}-${m}-${dd}`;
 
     const dayOfWeek = cursor.getDay();
-    if (dayOfWeek >= 1 && dayOfWeek <= 5 && !isDateFullHoliday(holidays, dateStr)) {
+    if (
+      dayOfWeek >= 1 &&
+      dayOfWeek <= 5 &&
+      !isDateFullHoliday(holidays, dateStr, classroom.id, classroom.gradeRoom)
+    ) {
       const expected = getExpectedPeriodsForRoomOnDate({
         classroom,
         dateStr,

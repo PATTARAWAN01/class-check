@@ -122,6 +122,7 @@ import SchoolTimetableImporter from "@/components/SchoolTimetableImporter";
 import TimetableManagerPanel from "@/components/TimetableManagerPanel";
 import MissingCheckinMonitor from "@/components/MissingCheckinMonitor";
 import HolidaysAndBackupPanel from "@/components/HolidaysAndBackupPanel";
+import ManualTeacherLeavePanel from "@/components/ManualTeacherLeavePanel";
 import { generateSecurePin } from "@/lib/pinUtils";
 import { getEffectivePeriodCount, deduplicateAttendanceRecords } from "@/lib/attendanceUtils";
 
@@ -2613,6 +2614,14 @@ export default function AdminPage() {
       {/* ========================================================== */}
       {activeTab === "substitute" && (
         <div className="space-y-6">
+          {/* Manual Unassigned Teacher Leave Panel */}
+          <ManualTeacherLeavePanel
+            teachers={teachers}
+            timetable={timetable}
+            activeTerm={terms.find((t) => t.isActive) || terms[0] || null}
+            onSuccess={loadAllData}
+            showNotice={showNotice}
+          />
           {/* Hero Auto-Sync Card: nongwuaso-sub.netlify.app */}
           <div className="bg-gradient-to-br from-indigo-900 via-indigo-800 to-slate-900 rounded-2xl p-6 text-white shadow-lg border border-indigo-700/50 relative overflow-hidden">
             <div className="absolute top-0 right-0 -mt-8 -mr-8 w-48 h-48 bg-indigo-500/10 rounded-full blur-2xl pointer-events-none" />
@@ -4507,6 +4516,7 @@ export default function AdminPage() {
           {/* Tracking Start Date, School Holidays & Full Backup/Restore JSON */}
           <HolidaysAndBackupPanel
             holidays={holidays}
+            classrooms={classrooms}
             schoolProfile={schoolProfile}
             onRefresh={loadAllData}
             showNotice={showNotice}
@@ -4896,6 +4906,7 @@ export default function AdminPage() {
         schoolProfile={schoolProfile}
         initialDate={getThaiDateString()}
         timetable={timetable}
+        holidays={holidays}
       />
 
       {/* ========================================================== */}

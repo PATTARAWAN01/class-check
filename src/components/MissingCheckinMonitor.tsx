@@ -212,17 +212,39 @@ export default function MissingCheckinMonitor({
         </div>
       ) : (
         <>
-          {/* Partial Holiday Notice */}
-          {summary.partialHolidays.length > 0 && (
-            <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-900 flex items-center gap-2">
-              <CalendarOff className="w-4 h-4 text-amber-600 shrink-0" />
-              <span>
-                วันนี้มีการงดการสอนบางคาบ:{" "}
-                {summary.partialHolidays
-                  .map((h) => `${h.title} (คาบ ${(h.periods || []).join(", ")})`)
-                  .join(" • ")}{" "}
-                — ระบบตัดคาบเหล่านี้ออกจากการนับแล้ว
-              </span>
+          {/* Partial & Per-Room Holiday Notice */}
+          {(summary.partialHolidays.length > 0 || summary.roomSpecificHolidays.length > 0) && (
+            <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-900 space-y-1">
+              {summary.partialHolidays.length > 0 && (
+                <div className="flex items-center gap-2">
+                  <CalendarOff className="w-4 h-4 text-amber-600 shrink-0" />
+                  <span>
+                    งดการสอนทั้งโรงเรียนบางคาบ:{" "}
+                    {summary.partialHolidays
+                      .map((h) => `${h.title} (คาบ ${(h.periods || []).join(", ")})`)
+                      .join(" • ")}{" "}
+                    — ระบบตัดคาบเหล่านี้ออกจากการนับแล้ว
+                  </span>
+                </div>
+              )}
+              {summary.roomSpecificHolidays.length > 0 && (
+                <div className="flex items-center gap-2">
+                  <CalendarOff className="w-4 h-4 text-teal-600 shrink-0" />
+                  <span>
+                    วันหยุด/กิจกรรมเฉพาะบางห้อง:{" "}
+                    {summary.roomSpecificHolidays
+                      .map((h) => {
+                        const roomNames = classrooms
+                          .filter((c) => h.classroomIds?.includes(c.id))
+                          .map((c) => c.gradeRoom)
+                          .join(", ");
+                        return `${h.title} (${roomNames || `${h.classroomIds?.length || 0} ห้อง`})`;
+                      })
+                      .join(" • ")}{" "}
+                    — ตัดออกจากรายการค้างเช็คแล้ว
+                  </span>
+                </div>
+              )}
             </div>
           )}
 

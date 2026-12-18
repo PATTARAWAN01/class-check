@@ -42,6 +42,7 @@ import {
   subscribeSubstituteAssignments,
   getSchoolHolidays,
   getSchoolProfile,
+  isSubstituteUnassigned,
 } from "@/lib/storage";
 import {
   Classroom,
@@ -405,10 +406,17 @@ export default function StudentCheckPage() {
     setRoomTodayLogs(roomLogs.filter((l) => l.date === checkDate));
   }
 
-  // Holiday check for currently selected date & period (locks submit 100%)
+  // Holiday check for currently selected date, period & classroom (locks submit 100%)
   const currentPeriodHoliday = useMemo(() => {
-    return getHolidayForDatePeriod(holidays, checkDate, periodStart);
-  }, [holidays, checkDate, periodStart]);
+    const room = classrooms.find((c) => c.id === selectedRoomId);
+    return getHolidayForDatePeriod(
+      holidays,
+      checkDate,
+      periodStart,
+      selectedRoomId || undefined,
+      room?.gradeRoom
+    );
+  }, [holidays, checkDate, periodStart, selectedRoomId, classrooms]);
 
   // Missing check-in history for this classroom (from trackingStartDate up to today)
   const missingHistory = useMemo(() => {
@@ -754,33 +762,39 @@ export default function StudentCheckPage() {
             (Number(s.periodStart) <= matchedTT.periodStart && Number(s.periodEnd) >= matchedTT.periodStart))
       );
 
-      if (activeSub) {
-        setSelectedTeacherId(activeSub.substituteTeacherId);
-      } else {
+      const isUnassignedLeave = Boolean(activeSub && isSubstituteUnassigned(activeSub));
+
+      const matchRegularTeacher = () => {
         // Match teacher by id or name (resilient to prefix and variant spelling like โตบำรุง / โถบำรุง)
         const normTeacherName = (str: string) =>
           (str || "")
-            .replace(/^(นาย|นาง|นางสาว)/, "")
+            .replace(/^(นาย|นาง|นางสาว|ว่าที่ร้อยตรี|ดร\.|อ\.|ครู)/, "")
             .replace(/\s+/g, "")
             .replace(/โถบำรุง/g, "โตบำรุง")
             .trim();
 
-        const cleanTTTch = normTeacherName(matchedTT.teacherName);
+        const targetName = activeSub?.originalTeacherName || matchedTT.teacherName;
+        const targetId = activeSub?.originalTeacherId || matchedTT.teacherId;
+        const cleanTTTch = normTeacherName(targetName);
         const tch = currentTch.find((t) => {
           const tNorm = normTeacherName(t.fullName);
           return (
+            (targetId && t.id === targetId) ||
             t.id === matchedTT.teacherId ||
-            t.fullName === matchedTT.teacherName ||
-            `${t.prefix}${t.fullName}` === matchedTT.teacherName ||
+            t.fullName === targetName ||
+            `${t.prefix}${t.fullName}` === targetName ||
             (cleanTTTch && tNorm === cleanTTTch) ||
             (cleanTTTch && (tNorm.includes(cleanTTTch) || cleanTTTch.includes(tNorm)))
           );
         });
-        if (tch) {
-          setSelectedTeacherId(tch.id);
-        } else {
-          setSelectedTeacherId("");
-        }
+        return tch ? tch.id : "";
+      };
+
+      if (activeSub && !isUnassignedLeave) {
+        setSelectedTeacherId(activeSub.substituteTeacherId);
+      } else {
+        // Regular class OR unassigned teacher leave -> show the regular teacher's name!
+        setSelectedTeacherId(matchRegularTeacher());
       }
 
       const isContinuous = matchedTT.periodEnd > matchedTT.periodStart;
@@ -789,7 +803,15 @@ export default function StudentCheckPage() {
         : `คาบที่ ${periodNum}`;
 
       const subInfo = activeSub
-        ? ` ➡️ ครูผู้สอนแทน: ${activeSub.substituteTeacherName}`
+        ? isUnassignedLeave
+          ? ` ➡️ ครูประจำวิชาลา (${
+              activeSub.leaveType === "sick"
+                ? "ลาป่วย"
+                : activeSub.leaveType === "personal"
+                ? "ลากิจ"
+                : "ไปราชการ"
+            }) ไม่มีครูสอนแทน — ระบบบันทึกสถานะลาให้อัตโนมัติแล้ว`
+          : ` ➡️ ครูผู้สอนแทน: ${activeSub.substituteTeacherName}`
         : "";
 
       setAutoDetectedNotice(
@@ -1056,6 +1078,13 @@ export default function StudentCheckPage() {
     if (currentPeriodHoliday) {
       alert(
         `ไม่สามารถบันทึกได้ เนื่องจากวัน/คาบนี้ถูกกำหนดเป็นวันหยุด/งดการเรียนการสอน (${currentPeriodHoliday.title})`
+      );
+      return;
+    }
+
+    if (currentSubstitute && isSubstituteUnassigned(currentSubstitute)) {
+      alert(
+        `ไม่สามารถบันทึกได้ เนื่องจากครูประจำวิชา (${currentSubstitute.originalTeacherName}) ลาและไม่มีครูสอนแทน — ระบบได้บันทึกสถานะครูลาให้อัตโนมัติแล้ว`
       );
       return;
     }
@@ -1384,13 +1413,22 @@ export default function StudentCheckPage() {
                     )
                   </div>
 
-                  <div className="p-2.5 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-900 font-semibold flex items-center gap-2">
-                    <UserCheck className="w-4 h-4 text-emerald-600 shrink-0" />
-                    <span>
-                      ครูผู้สอนแทน: <strong>{sub.substituteTeacherName}</strong> (
-                      {sub.substituteDepartment.replace("กลุ่มสาระการเรียนรู้", "")})
-                    </span>
-                  </div>
+                  {isSubstituteUnassigned(sub) ? (
+                    <div className="p-2.5 rounded-xl bg-rose-50 border border-rose-200 text-rose-900 font-semibold flex items-center gap-2">
+                      <Lock className="w-4 h-4 text-rose-600 shrink-0" />
+                      <span>
+                        ยังไม่มีครูสอนแทน &bull; ระบบบันทึกสถานะครูลาอัตโนมัติแล้ว (ไม่ต้องเช็คคาบนี้)
+                      </span>
+                    </div>
+                  ) : (
+                    <div className="p-2.5 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-900 font-semibold flex items-center gap-2">
+                      <UserCheck className="w-4 h-4 text-emerald-600 shrink-0" />
+                      <span>
+                        ครูผู้สอนแทน: <strong>{sub.substituteTeacherName}</strong> (
+                        {sub.substituteDepartment.replace("กลุ่มสาระการเรียนรู้", "")})
+                      </span>
+                    </div>
+                  )}
                 </div>
               ))}
             </div>
@@ -1764,6 +1802,31 @@ export default function StudentCheckPage() {
                 ดูรายการ
               </span>
             </button>
+          )}
+
+          {/* Unassigned Teacher Leave Lock Banner */}
+          {currentSubstitute && isSubstituteUnassigned(currentSubstitute) && (
+            <div className="p-4 rounded-2xl bg-rose-50 border-2 border-rose-300 text-rose-950 flex items-start gap-3 shadow-sm">
+              <div className="w-10 h-10 rounded-xl bg-rose-200 text-rose-800 flex items-center justify-center shrink-0">
+                <Lock className="w-5 h-5" />
+              </div>
+              <div className="text-xs sm:text-sm">
+                <div className="font-bold text-rose-950">
+                  ครูประจำวิชาลา ({currentSubstitute.originalTeacherName}) &bull; ไม่มีครูสอนแทน
+                </div>
+                <div className="text-rose-800 mt-0.5">
+                  สถานะ:{" "}
+                  <strong>
+                    {currentSubstitute.leaveType === "sick"
+                      ? "ลาป่วย"
+                      : currentSubstitute.leaveType === "personal"
+                      ? "ลากิจ"
+                      : "ไปราชการ"}
+                  </strong>{" "}
+                  — ระบบได้บันทึกสถานะครูลาเข้าสู่ระบบกลางให้อัตโนมัติแล้ว และล็อกไม่ให้นักเรียนเช็คคาบนี้
+                </div>
+              </div>
+            </div>
           )}
 
           {/* Holiday Lock Alert Banner */}
@@ -2450,6 +2513,17 @@ export default function StudentCheckPage() {
                   <CalendarOff className="w-4 h-4" />
                   <span>วันหยุด/งดการสอน [{currentPeriodHoliday.title}] &bull; ปิดการบันทึก</span>
                 </button>
+              ) : currentSubstitute && isSubstituteUnassigned(currentSubstitute) ? (
+                <button
+                  type="button"
+                  disabled
+                  className="w-full sm:w-auto px-6 py-3 bg-rose-100 text-rose-900 border border-rose-300 font-bold rounded-xl cursor-not-allowed text-xs sm:text-sm ml-auto flex items-center justify-center gap-2"
+                >
+                  <Lock className="w-4 h-4" />
+                  <span>
+                    ครูประจำวิชาลา (ไม่มีครูสอนแทน) &bull; ระบบบันทึกอัตโนมัติแล้ว
+                  </span>
+                </button>
               ) : currentPeriodSpecialInfo ? (
                 <button
                   type="button"
@@ -2596,31 +2670,41 @@ export default function StudentCheckPage() {
                             </span>
                           )}
 
-                          {/* Term-wide Actions (Edit & Delete; all edits logged in editHistory) */}
-                          <div className="flex items-center gap-1.5">
-                            <button
-                              type="button"
-                              onClick={() => handleStartEdit(log)}
-                              className={`inline-flex items-center gap-1 px-3 py-1 rounded-lg text-xs font-bold transition-all ${
-                                isCurrentlyEditing
-                                  ? "bg-amber-600 text-white shadow-xs"
-                                  : "bg-amber-50 text-amber-800 hover:bg-amber-100 border border-amber-300 active:scale-95"
-                              }`}
-                              title="แก้ไขข้อมูลการบันทึก"
+                          {/* Term-wide Actions (Locked for system auto-recorded teacher leave) */}
+                          {log.isAutoTeacherLeave || log.id?.startsWith("att_leave_") ? (
+                            <span
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-bold bg-rose-50 text-rose-700 border border-rose-200"
+                              title="ระบบบันทึกสถานะครูลาให้อัตโนมัติ (ไม่มีครูสอนแทน)"
                             >
-                              <Edit3 className="w-3.5 h-3.5" />
-                              <span>{isCurrentlyEditing ? "กำลังแก้ไข" : "แก้ไข"}</span>
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => handleDeleteRecord(log)}
-                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-bold bg-rose-50 text-rose-700 hover:bg-rose-100 border border-rose-300 active:scale-95 transition-all shadow-xs"
-                              title="ลบข้อมูลการบันทึกนี้"
-                            >
-                              <Trash2 className="w-3.5 h-3.5 text-rose-600" />
-                              <span>ลบ</span>
-                            </button>
-                          </div>
+                              <Lock className="w-3 h-3" />
+                              <span>ระบบบันทึกครูลา</span>
+                            </span>
+                          ) : (
+                            <div className="flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => handleStartEdit(log)}
+                                className={`inline-flex items-center gap-1 px-3 py-1 rounded-lg text-xs font-bold transition-all ${
+                                  isCurrentlyEditing
+                                    ? "bg-amber-600 text-white shadow-xs"
+                                    : "bg-amber-50 text-amber-800 hover:bg-amber-100 border border-amber-300 active:scale-95"
+                                }`}
+                                title="แก้ไขข้อมูลการบันทึก"
+                              >
+                                <Edit3 className="w-3.5 h-3.5" />
+                                <span>{isCurrentlyEditing ? "กำลังแก้ไข" : "แก้ไข"}</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleDeleteRecord(log)}
+                                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-bold bg-rose-50 text-rose-700 hover:bg-rose-100 border border-rose-300 active:scale-95 transition-all shadow-xs"
+                                title="ลบข้อมูลการบันทึกนี้"
+                              >
+                                <Trash2 className="w-3.5 h-3.5 text-rose-600" />
+                                <span>ลบ</span>
+                              </button>
+                            </div>
+                          )}
                         </div>
                       </div>
                     );

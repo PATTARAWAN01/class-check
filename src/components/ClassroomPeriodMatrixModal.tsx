@@ -9,9 +9,10 @@ import {
   Image as ImageIcon,
   Loader2,
 } from "lucide-react";
-import { Classroom, AttendanceRecord, SchoolProfile, TimetableEntry } from "@/types";
+import { Classroom, AttendanceRecord, SchoolProfile, TimetableEntry, SchoolHoliday } from "@/types";
 import { formatThaiDateLong, formatThaiDateShort, getThaiDateString, getThaiOffsetDate } from "@/lib/dateUtils";
 import { getSpecialNonCheckedPeriodInfo } from "@/lib/attendanceUtils";
+import { getHolidayForDatePeriod } from "@/lib/missingCheckinUtils";
 import { toPng } from "html-to-image";
 
 interface ClassroomPeriodMatrixModalProps {
@@ -22,6 +23,7 @@ interface ClassroomPeriodMatrixModalProps {
   schoolProfile: SchoolProfile;
   initialDate?: string;
   timetable?: TimetableEntry[];
+  holidays?: SchoolHoliday[];
 }
 
 function getTeacherFirstName(fullName: string = ""): string {
@@ -41,6 +43,7 @@ export default function ClassroomPeriodMatrixModal({
   schoolProfile,
   initialDate,
   timetable = [],
+  holidays = [],
 }: ClassroomPeriodMatrixModalProps) {
   const [selectedDate, setSelectedDate] = useState(() => initialDate || getThaiDateString());
   const [selectedGrade, setSelectedGrade] = useState<string>("all");
@@ -159,13 +162,19 @@ export default function ClassroomPeriodMatrixModal({
   // Count expected check-in periods for a classroom on the selected date (excluding activities and free periods)
   const getExpectedPeriodCount = (clsId: string, gradeRoom: string): number => {
     let count = 0;
+    let hasHoliday = false;
     for (let p = 1; p <= 7; p++) {
+      if (getHolidayForDatePeriod(holidays, selectedDate, p, clsId, gradeRoom)) {
+        hasHoliday = true;
+        continue;
+      }
       const tt = getTimetableEntry(clsId, gradeRoom, p, dayOfWeek);
       const special = getSpecialNonCheckedPeriodInfo(clsId, gradeRoom, dayOfWeek, p, tt);
       if (!special) {
         count++;
       }
     }
+    if (count === 0 && hasHoliday) return 0;
     return count > 0 ? count : 7;
   };
 
@@ -181,13 +190,17 @@ export default function ClassroomPeriodMatrixModal({
       const count = roomMap ? roomMap.size : 0;
       const expected = getExpectedPeriodCount(c.id, c.gradeRoom);
       totalCheckedPeriods += count;
+      if (expected === 0) {
+        // Holiday/field trip room — do not count as missing
+        return;
+      }
       if (count >= expected) fullyChecked++;
       else if (count > 0) partiallyChecked++;
       else notChecked++;
     });
 
     return { fullyChecked, partiallyChecked, notChecked, totalCheckedPeriods };
-  }, [sortedClassrooms, matrixMap, dayOfWeek, timetable]);
+  }, [sortedClassrooms, matrixMap, dayOfWeek, timetable, holidays, selectedDate]);
 
   if (!isOpen) return null;
 
@@ -509,6 +522,28 @@ export default function ClassroomPeriodMatrixModal({
                                   </div>
                                 )}
                               </div>
+                            </td>
+                          );
+                        }
+
+                        // Case 1B: Configured Holiday / Field Trip (School-wide or Per-Classroom)
+                        const roomHoliday = getHolidayForDatePeriod(
+                          holidays,
+                          selectedDate,
+                          pNum,
+                          cls.id,
+                          cls.gradeRoom
+                        );
+                        if (roomHoliday) {
+                          return (
+                            <td
+                              key={pNum}
+                              className="p-1 border border-slate-300 bg-teal-50/90 text-teal-900 text-center font-medium"
+                              title={`วันหยุด/กิจกรรม: ${roomHoliday.title}`}
+                            >
+                              <span className="text-[9.5px] sm:text-[10px] px-1 py-0.5 rounded bg-teal-100 text-teal-800 border border-teal-200 font-bold inline-block max-w-full truncate">
+                                {roomHoliday.title}
+                              </span>
                             </td>
                           );
                         }

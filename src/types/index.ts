@@ -122,6 +122,7 @@ export interface AttendanceRecord {
   originalTeacherId?: string;
   originalTeacherName?: string;
   substituteAssignmentId?: string;
+  isAutoTeacherLeave?: boolean;
   createdAt: string;
   updatedAt?: string;
   updatedByStudent?: string;
@@ -151,9 +152,10 @@ export type SchoolHolidayScope = "all_day" | "periods";
 export interface SchoolHoliday {
   id: string;
   date: string; // YYYY-MM-DD
-  title: string; // เช่น "วันพ่อแห่งชาติ", "วันกีฬาสี", "สอบกลางภาค"
+  title: string; // เช่น "วันพ่อแห่งชาติ", "วันกีฬาสี", "ทัศนศึกษา ม.5"
   scope: SchoolHolidayScope;
   periods?: number[]; // ใช้เมื่อ scope === "periods" เช่น [5, 6, 7]
+  classroomIds?: string[]; // ว่าง/undefined = ทั้งโรงเรียน, มีค่า = เฉพาะห้องที่เลือก เช่น ["m5_1", "m5_2"]
   note?: string;
   createdAt: string;
 }

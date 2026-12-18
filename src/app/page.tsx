@@ -38,7 +38,7 @@ import { AcademicTerm, Classroom, Teacher, AttendanceRecord, SchoolProfile, Subs
 import { DEPARTMENTS } from "@/lib/constants";
 import { getThaiDateString, getThaiOffsetDate, formatThaiDateLong } from "@/lib/dateUtils";
 import { getEffectivePeriodCount, deduplicateAttendanceRecords, getSpecialNonCheckedPeriodInfo } from "@/lib/attendanceUtils";
-import { isDateFullHoliday } from "@/lib/missingCheckinUtils";
+import { isDateFullHoliday, getHolidayForDatePeriod, isSchoolWideHoliday } from "@/lib/missingCheckinUtils";
 import ClassroomPeriodMatrixModal from "@/components/ClassroomPeriodMatrixModal";
 
 
@@ -398,11 +398,17 @@ export default function StatisticsPage() {
 
   const getExpectedPeriodCountForMatrix = (clsId: string, gradeRoom: string): number => {
     let count = 0;
+    let hasHoliday = false;
     for (let p = 1; p <= 7; p++) {
+      if (getHolidayForDatePeriod(holidays, matrixDate, p, clsId, gradeRoom)) {
+        hasHoliday = true;
+        continue;
+      }
       const tt = getTimetableEntryForMatrix(clsId, gradeRoom, p, matrixDayOfWeek);
       const special = getSpecialNonCheckedPeriodInfo(clsId, gradeRoom, matrixDayOfWeek, p, tt);
       if (!special) count++;
     }
+    if (count === 0 && hasHoliday) return 0;
     return count > 0 ? count : 7;
   };
 
@@ -417,13 +423,14 @@ export default function StatisticsPage() {
       const count = roomMap ? roomMap.size : 0;
       const expected = getExpectedPeriodCountForMatrix(c.id, c.gradeRoom);
       totalCheckedPeriods += count;
+      if (expected === 0) return;
       if (count >= expected) fullyChecked++;
       else if (count > 0) partiallyChecked++;
       else notChecked++;
     });
 
     return { fullyChecked, partiallyChecked, notChecked, totalCheckedPeriods };
-  }, [matrixSortedClassrooms, matrixMap, matrixDayOfWeek, timetable]);
+  }, [matrixSortedClassrooms, matrixMap, matrixDayOfWeek, timetable, holidays, matrixDate]);
 
   return (
     <div className="space-y-6">
@@ -683,18 +690,49 @@ export default function StatisticsPage() {
         {/* Holiday Notice on Selected Matrix Date */}
         {(() => {
           const fullHol = isDateFullHoliday(holidays, matrixDate);
-          const partialHols = holidays.filter((h) => h.date === matrixDate && h.scope === "periods");
-          if (!fullHol && partialHols.length === 0) return null;
+          const partialHols = holidays.filter(
+            (h) => h.date === matrixDate && h.scope === "periods" && isSchoolWideHoliday(h)
+          );
+          const roomHols = holidays.filter(
+            (h) => h.date === matrixDate && !isSchoolWideHoliday(h)
+          );
+          if (!fullHol && partialHols.length === 0 && roomHols.length === 0) return null;
           return (
-            <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-amber-900 text-xs flex items-center gap-2">
-              <Calendar className="w-4 h-4 text-amber-600 shrink-0" />
-              <span>
-                {fullHol
-                  ? `วันที่เลือกเป็นวันหยุด / งดการเรียนการสอนทั้งวัน: ${fullHol.title}`
-                  : `วันที่มีการงดการสอนบางคาบ: ${partialHols
+            <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-amber-900 text-xs space-y-1">
+              {fullHol && (
+                <div className="flex items-center gap-2">
+                  <Calendar className="w-4 h-4 text-amber-600 shrink-0" />
+                  <span>วันที่เลือกเป็นวันหยุด / งดการเรียนการสอนทั้งโรงเรียน: {fullHol.title}</span>
+                </div>
+              )}
+              {partialHols.length > 0 && (
+                <div className="flex items-center gap-2">
+                  <Calendar className="w-4 h-4 text-amber-600 shrink-0" />
+                  <span>
+                    งดการสอนทั้งโรงเรียนบางคาบ:{" "}
+                    {partialHols
                       .map((h) => `${h.title} (คาบ ${(h.periods || []).join(", ")})`)
-                      .join(" • ")}`}
-              </span>
+                      .join(" • ")}
+                  </span>
+                </div>
+              )}
+              {roomHols.length > 0 && (
+                <div className="flex items-center gap-2">
+                  <Calendar className="w-4 h-4 text-teal-600 shrink-0" />
+                  <span>
+                    กิจกรรม/วันหยุดเฉพาะบางห้อง:{" "}
+                    {roomHols
+                      .map((h) => {
+                        const names = classrooms
+                          .filter((c) => h.classroomIds?.includes(c.id))
+                          .map((c) => c.gradeRoom)
+                          .join(", ");
+                        return `${h.title} (${names || `${h.classroomIds?.length || 0} ห้อง`})`;
+                      })
+                      .join(" • ")}
+                  </span>
+                </div>
+              )}
             </div>
           );
         })()}
@@ -829,6 +867,28 @@ export default function StatisticsPage() {
                                 </div>
                               )}
                             </div>
+                          </td>
+                        );
+                      }
+
+                      // Case 1B: Configured Holiday / Field Trip (School-wide or Per-Classroom)
+                      const roomHoliday = getHolidayForDatePeriod(
+                        holidays,
+                        matrixDate,
+                        pNum,
+                        cls.id,
+                        cls.gradeRoom
+                      );
+                      if (roomHoliday) {
+                        return (
+                          <td
+                            key={pNum}
+                            className="p-1 border border-slate-300 bg-teal-50/90 text-teal-900 text-center font-medium"
+                            title={`วันหยุด/กิจกรรม: ${roomHoliday.title}`}
+                          >
+                            <span className="text-[9.5px] sm:text-[10px] px-1 py-0.5 rounded bg-teal-100 text-teal-800 border border-teal-200 font-bold inline-block max-w-full truncate">
+                              {roomHoliday.title}
+                            </span>
                           </td>
                         );
                       }
@@ -1759,6 +1819,7 @@ export default function StatisticsPage() {
           schoolProfile={schoolProfile}
           initialDate={matrixDate}
           timetable={timetable}
+          holidays={holidays}
         />
       )}
     </div>

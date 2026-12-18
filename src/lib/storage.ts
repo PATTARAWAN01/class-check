@@ -1170,6 +1170,106 @@ export async function saveSchoolProfile(profile: SchoolProfile): Promise<void> {
 // ==================== SUBSTITUTE ASSIGNMENTS ====================
 export const INITIAL_SUBSTITUTES_2569: SubstituteAssignment[] = [];
 
+export function isSubstituteUnassigned(sub?: Partial<SubstituteAssignment> | null): boolean {
+  if (!sub) return false;
+  const name = (sub.substituteTeacherName || "").trim();
+  return (
+    !name ||
+    name === "-" ||
+    name.includes("ยังไม่มี") ||
+    name.includes("ไม่มีผู้สอนแทน") ||
+    name.includes("ไม่มีครูสอนแทน")
+  );
+}
+
+export function getAutoLeaveAttendanceId(
+  date: string,
+  classroomId: string,
+  period: number
+): string {
+  const safeRoom = (classroomId || "room").replace(/[^a-zA-Z0-9_-]/g, "_");
+  return `att_leave_${date}_${safeRoom}_p${period}`;
+}
+
+export function buildAutoLeaveAttendanceRecord(
+  sub: SubstituteAssignment,
+  period: number
+): AttendanceRecord {
+  const leaveLabel =
+    sub.leaveType === "sick"
+      ? "ลาป่วย"
+      : sub.leaveType === "personal"
+      ? "ลากิจ"
+      : "ไปราชการ";
+  const bareOrig = (sub.originalTeacherName || "")
+    .replace(/^(นางสาว|นาย|นาง|ว่าที่ร้อยตรี|ดร\.|อ\.|ครู)\s*/, "")
+    .trim();
+  const resolvedTeacherId =
+    sub.originalTeacherId || (bareOrig ? `tch_${bareOrig.replace(/\s+/g, "_")}` : "tch_unknown");
+
+  return {
+    id: getAutoLeaveAttendanceId(sub.date, sub.classroomId, period),
+    termId: sub.termId || "term_2_2569",
+    date: sub.date,
+    dayOfWeek: sub.dayOfWeek || new Date(`${sub.date}T12:00:00+07:00`).getDay() || 1,
+    periodStart: period,
+    periodEnd: period,
+    periodCount: 1,
+    classroomId: sub.classroomId,
+    gradeRoom: sub.gradeRoom,
+    subjectId: sub.subjectCode ? `subj_${sub.subjectCode.trim()}` : `subj_auto_${period}`,
+    subjectCode: sub.subjectCode || "",
+    subjectName: sub.subjectName || sub.subjectCode || "วิชาตามตาราง",
+    teacherId: resolvedTeacherId,
+    teacherName: sub.originalTeacherName || "ไม่ระบุ",
+    status: "absent",
+    absenceReason: sub.leaveType || "personal",
+    absenceNote: `${leaveLabel} (ไม่มีครูสอนแทน)`,
+    recordedByStudent: "ระบบอัตโนมัติ (ครูลา-ไม่มีสอนแทน)",
+    isSubstitute: false,
+    isAutoTeacherLeave: true,
+    substituteAssignmentId: sub.id,
+    createdAt: sub.createdAt || new Date().toISOString(),
+  };
+}
+
+async function syncAutoLeaveAttendanceForSubstitute(sub: SubstituteAssignment): Promise<void> {
+  const pStart = Number(sub.periodStart) || 1;
+  const pEnd = Math.max(pStart, Number(sub.periodEnd) || pStart);
+  const unassigned = isSubstituteUnassigned(sub);
+
+  for (let p = pStart; p <= pEnd; p++) {
+    const autoAttId = getAutoLeaveAttendanceId(sub.date, sub.classroomId, p);
+    if (unassigned) {
+      const record = buildAutoLeaveAttendanceRecord(sub, p);
+      await addAttendanceLog(record);
+    } else {
+      // If previously unassigned and now assigned a substitute, remove the auto-leave record
+      if (db) {
+        try {
+          const snap = await getDoc(doc(db, "attendance_logs", autoAttId));
+          if (snap.exists()) {
+            await deleteAttendanceLog(autoAttId);
+          }
+        } catch (e) {
+          console.warn("Could not clean previous auto-leave record:", e);
+        }
+      } else {
+        await deleteAttendanceLog(autoAttId);
+      }
+    }
+  }
+}
+
+async function cleanupAutoLeaveAttendanceForSubstitute(sub: SubstituteAssignment): Promise<void> {
+  const pStart = Number(sub.periodStart) || 1;
+  const pEnd = Math.max(pStart, Number(sub.periodEnd) || pStart);
+  for (let p = pStart; p <= pEnd; p++) {
+    const autoAttId = getAutoLeaveAttendanceId(sub.date, sub.classroomId, p);
+    await deleteAttendanceLog(autoAttId);
+  }
+}
+
 export async function getSubstituteAssignments(): Promise<SubstituteAssignment[]> {
   checkAndMigrateSeedData();
   if (db) {
@@ -1187,44 +1287,70 @@ export async function getSubstituteAssignments(): Promise<SubstituteAssignment[]
 }
 
 export async function saveSubstituteAssignment(sub: SubstituteAssignment): Promise<void> {
+  const cleanSub = deepCleanForFirestore(sub) as SubstituteAssignment;
   if (db) {
     try {
-      await setDoc(doc(db, "substitute_assignments", sub.id), sub);
+      await setDoc(doc(db, "substitute_assignments", cleanSub.id), cleanSub);
     } catch (e) {
       console.warn("Firestore error saving substitute assignment:", e);
     }
   }
   const current = getLocal<SubstituteAssignment[]>(STORAGE_KEYS.SUBSTITUTES, []);
-  const index = current.findIndex((s) => s.id === sub.id);
+  const index = current.findIndex((s) => s.id === cleanSub.id);
   if (index >= 0) {
-    current[index] = sub;
+    current[index] = cleanSub;
   } else {
-    current.unshift(sub);
+    current.unshift(cleanSub);
   }
   setLocal(STORAGE_KEYS.SUBSTITUTES, current);
+
+  // Sync automatic leave attendance record (creates if unassigned, cleans up if assigned)
+  try {
+    await syncAutoLeaveAttendanceForSubstitute(cleanSub);
+  } catch (e) {
+    console.warn("Auto-leave attendance sync warning:", e);
+  }
 }
 
 export async function deleteSubstituteAssignment(id: string): Promise<void> {
+  let targetSub: SubstituteAssignment | null = null;
   if (db) {
     try {
+      const snap = await getDoc(doc(db, "substitute_assignments", id));
+      if (snap.exists()) {
+        targetSub = snap.data() as SubstituteAssignment;
+      }
       await deleteDoc(doc(db, "substitute_assignments", id));
     } catch (e) {
       console.warn("Firestore error deleting substitute assignment:", e);
     }
   }
   const current = getLocal<SubstituteAssignment[]>(STORAGE_KEYS.SUBSTITUTES, []);
+  if (!targetSub) {
+    targetSub = current.find((s) => s.id === id) || null;
+  }
   const filtered = current.filter((s) => s.id !== id);
   setLocal(STORAGE_KEYS.SUBSTITUTES, filtered);
+
+  if (targetSub && isSubstituteUnassigned(targetSub)) {
+    try {
+      await cleanupAutoLeaveAttendanceForSubstitute(targetSub);
+    } catch (e) {
+      console.warn("Auto-leave cleanup warning:", e);
+    }
+  }
 }
 
 export async function deleteSubstituteAssignmentsByDate(date: string): Promise<number> {
   let count = 0;
+  const deletedSubs: SubstituteAssignment[] = [];
   if (db) {
     try {
       const q = query(collection(db, "substitute_assignments"), where("date", "==", date));
       const snap = await getDocs(q);
       const docsToDelete = snap.docs;
       count = docsToDelete.length;
+      docsToDelete.forEach((d) => deletedSubs.push(d.data() as SubstituteAssignment));
 
       // Batch delete in chunks of 400
       for (let i = 0; i < docsToDelete.length; i += 400) {
@@ -1251,17 +1377,29 @@ export async function deleteSubstituteAssignmentsByDate(date: string): Promise<n
 
   // Update local storage
   const current = getLocal<SubstituteAssignment[]>(STORAGE_KEYS.SUBSTITUTES, []);
+  if (deletedSubs.length === 0) {
+    current.filter((s) => s.date === date).forEach((s) => deletedSubs.push(s));
+  }
   const filtered = current.filter((s) => s.date !== date);
   if (count === 0) {
     count = current.length - filtered.length;
   }
   setLocal(STORAGE_KEYS.SUBSTITUTES, filtered);
 
+  for (const sub of deletedSubs) {
+    if (isSubstituteUnassigned(sub)) {
+      try {
+        await cleanupAutoLeaveAttendanceForSubstitute(sub);
+      } catch {}
+    }
+  }
+
   return count;
 }
 
 export async function deleteSubstituteAssignmentsByTeacher(date: string, teacherName: string): Promise<number> {
   let count = 0;
+  const deletedSubs: SubstituteAssignment[] = [];
   const cleanTarget = teacherName.replace(/^(นาย|นางสาว|นาง|ว่าที่ร้อยตรี|ดร\.)\s*/, "").trim();
 
   if (db) {
@@ -1276,6 +1414,7 @@ export async function deleteSubstituteAssignmentsByTeacher(date: string, teacher
       });
 
       count = docsToDelete.length;
+      docsToDelete.forEach((d) => deletedSubs.push(d.data() as SubstituteAssignment));
 
       // Batch delete
       for (let i = 0; i < docsToDelete.length; i += 400) {
@@ -1286,6 +1425,14 @@ export async function deleteSubstituteAssignmentsByTeacher(date: string, teacher
       }
     } catch (e) {
       console.warn("Firestore error deleting substitute assignments by teacher:", e);
+    }
+  }
+
+  for (const sub of deletedSubs) {
+    if (isSubstituteUnassigned(sub)) {
+      try {
+        await cleanupAutoLeaveAttendanceForSubstitute(sub);
+      } catch {}
     }
   }
 

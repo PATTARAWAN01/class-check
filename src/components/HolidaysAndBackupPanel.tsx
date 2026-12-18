@@ -1,8 +1,9 @@
 "use client";
 
-import React, { useState } from "react";
+import React, { useState, useMemo } from "react";
 import type {
   BackupSectionKey,
+  Classroom,
   SchoolHoliday,
   SchoolHolidayScope,
   SchoolProfile,
@@ -34,6 +35,7 @@ import {
 
 interface HolidaysAndBackupPanelProps {
   holidays: SchoolHoliday[];
+  classrooms: Classroom[];
   schoolProfile: SchoolProfile;
   onRefresh: () => Promise<void>;
   showNotice: (msg: string, type?: "success" | "error") => void;
@@ -70,6 +72,7 @@ function formatThaiDateTime(iso?: string): string {
 
 export default function HolidaysAndBackupPanel({
   holidays,
+  classrooms,
   schoolProfile,
   onRefresh,
   showNotice,
@@ -82,11 +85,64 @@ export default function HolidaysAndBackupPanel({
 
   // 2. Holiday form state
   const [holDate, setHolDate] = useState(() => getThaiDateString());
+  const [holEndDate, setHolEndDate] = useState("");
   const [holTitle, setHolTitle] = useState("");
   const [holScope, setHolScope] = useState<SchoolHolidayScope>("all_day");
   const [holPeriods, setHolPeriods] = useState<number[]>([5, 6, 7]);
+  const [holTargetMode, setHolTargetMode] = useState<"all_school" | "specific_rooms">("all_school");
+  const [holClassroomIds, setHolClassroomIds] = useState<string[]>([]);
   const [holNote, setHolNote] = useState("");
   const [savingHoliday, setSavingHoliday] = useState(false);
+
+  const sortedClassrooms = useMemo(() => {
+    const parseOrder = (gr: string) => {
+      const m = (gr || "").match(/(\d+)\/(\d+)/);
+      return m ? Number(m[1]) * 100 + Number(m[2]) : 9999;
+    };
+    return [...classrooms].sort((a, b) => parseOrder(a.gradeRoom) - parseOrder(b.gradeRoom));
+  }, [classrooms]);
+
+  const gradesList = useMemo(() => {
+    return Array.from(new Set(sortedClassrooms.map((c) => c.grade)));
+  }, [sortedClassrooms]);
+
+  const toggleHolidayClassroom = (clsId: string) => {
+    setHolClassroomIds((prev) =>
+      prev.includes(clsId) ? prev.filter((id) => id !== clsId) : [...prev, clsId]
+    );
+  };
+
+  const toggleHolidayGrade = (grade: string) => {
+    const roomIdsInGrade = sortedClassrooms
+      .filter((c) => c.grade === grade)
+      .map((c) => c.id);
+    const allSelected = roomIdsInGrade.every((id) => holClassroomIds.includes(id));
+    if (allSelected) {
+      setHolClassroomIds((prev) => prev.filter((id) => !roomIdsInGrade.includes(id)));
+    } else {
+      setHolClassroomIds((prev) => Array.from(new Set([...prev, ...roomIdsInGrade])));
+    }
+  };
+
+  const formatHolidayRoomsLabel = (h: SchoolHoliday): string => {
+    if (!h.classroomIds || h.classroomIds.length === 0) return "ทั้งโรงเรียน";
+    const matched = sortedClassrooms.filter((c) => h.classroomIds!.includes(c.id));
+    if (matched.length === 0) return `${h.classroomIds.length} ห้อง`;
+    // Group full grades neatly (e.g. "ม.5 ทั้งระดับ" instead of listing every room if all rooms of that grade are selected)
+    const parts: string[] = [];
+    const remaining = new Set(matched.map((c) => c.id));
+    for (const g of gradesList) {
+      const gRooms = sortedClassrooms.filter((c) => c.grade === g);
+      if (gRooms.length > 0 && gRooms.every((c) => remaining.has(c.id))) {
+        parts.push(`${g} ทั้งระดับ`);
+        gRooms.forEach((c) => remaining.delete(c.id));
+      }
+    }
+    sortedClassrooms
+      .filter((c) => remaining.has(c.id))
+      .forEach((c) => parts.push(c.gradeRoom));
+    return parts.join(", ");
+  };
 
   // 3. Backup / Restore state
   const [exportingBackup, setExportingBackup] = useState(false);
@@ -135,27 +191,75 @@ export default function HolidaysAndBackupPanel({
       showNotice("กรุณาเลือกอย่างน้อย 1 คาบที่งดการสอน", "error");
       return;
     }
+    if (holTargetMode === "specific_rooms" && holClassroomIds.length === 0) {
+      showNotice("กรุณาเลือกอย่างน้อย 1 ห้องเรียน (หรือเปลี่ยนเป็นทั้งโรงเรียน)", "error");
+      return;
+    }
+
+    const endDate = holEndDate && holEndDate >= holDate ? holEndDate : holDate;
+    const datesToCreate: string[] = [];
+    const cursor = new Date(`${holDate}T12:00:00+07:00`);
+    const endObj = new Date(`${endDate}T12:00:00+07:00`);
+    let safety = 0;
+    while (cursor <= endObj && safety < 31) {
+      const dow = cursor.getDay();
+      // If multi-day range, skip Sat/Sun automatically; if single day, allow any date
+      if (holDate === endDate || (dow >= 1 && dow <= 5)) {
+        const y = cursor.getFullYear();
+        const m = String(cursor.getMonth() + 1).padStart(2, "0");
+        const dd = String(cursor.getDate()).padStart(2, "0");
+        datesToCreate.push(`${y}-${m}-${dd}`);
+      }
+      cursor.setDate(cursor.getDate() + 1);
+      safety++;
+    }
+
+    if (datesToCreate.length === 0) {
+      showNotice("ไม่พบวันเปิดเรียน (จันทร์–ศุกร์) ในช่วงวันที่ที่เลือก", "error");
+      return;
+    }
 
     setSavingHoliday(true);
     try {
-      const id =
-        holScope === "all_day"
-          ? `hol_${holDate}_all`
-          : `hol_${holDate}_p${holPeriods.join("_")}`;
-      const holiday: SchoolHoliday = {
-        id,
-        date: holDate,
-        title: holTitle.trim(),
-        scope: holScope,
-        ...(holScope === "periods" ? { periods: holPeriods } : {}),
-        ...(holNote.trim() ? { note: holNote.trim() } : {}),
-        createdAt: new Date().toISOString(),
-      };
-      await saveSchoolHoliday(holiday);
+      const nowIso = new Date().toISOString();
+      const sortedSelectedRooms = [...holClassroomIds].sort();
+      const roomSuffix =
+        holTargetMode === "specific_rooms"
+          ? `_r${sortedSelectedRooms.length}_${Date.now().toString().slice(-4)}`
+          : "";
+
+      const records: SchoolHoliday[] = datesToCreate.map((d) => {
+        const id =
+          holScope === "all_day"
+            ? `hol_${d}_all${roomSuffix}`
+            : `hol_${d}_p${holPeriods.join("_")}${roomSuffix}`;
+        return {
+          id,
+          date: d,
+          title: holTitle.trim(),
+          scope: holScope,
+          ...(holScope === "periods" ? { periods: holPeriods } : {}),
+          ...(holTargetMode === "specific_rooms" ? { classroomIds: sortedSelectedRooms } : {}),
+          ...(holNote.trim() ? { note: holNote.trim() } : {}),
+          createdAt: nowIso,
+        };
+      });
+
+      if (records.length === 1) {
+        await saveSchoolHoliday(records[0]);
+      } else {
+        await saveSchoolHolidays(records);
+      }
+
       setHolTitle("");
+      setHolEndDate("");
       setHolNote("");
       await onRefresh();
-      showNotice(`เพิ่มวันหยุด/วันงดการสอน "${holiday.title}" เรียบร้อยแล้ว`);
+      showNotice(
+        records.length > 1
+          ? `เพิ่มวันหยุด/กิจกรรม "${records[0].title}" จำนวน ${records.length} วันเรียบร้อยแล้ว`
+          : `เพิ่มวันหยุด/วันงดการสอน "${records[0].title}" เรียบร้อยแล้ว`
+      );
     } catch (err: any) {
       console.error(err);
       showNotice("ไม่สามารถเพิ่มวันหยุดได้: " + (err.message || ""), "error");
@@ -390,11 +494,11 @@ export default function HolidaysAndBackupPanel({
         {/* Add Holiday Form */}
         <form
           onSubmit={handleAddHoliday}
-          className="p-4 rounded-xl bg-slate-50 border border-slate-200 space-y-3 text-xs"
+          className="p-4 rounded-xl bg-slate-50 border border-slate-200 space-y-3.5 text-xs"
         >
           <div className="grid grid-cols-1 sm:grid-cols-12 gap-3">
             <div className="sm:col-span-3">
-              <label className="block font-bold text-slate-700 mb-1">วันที่ *</label>
+              <label className="block font-bold text-slate-700 mb-1">วันที่เริ่มต้น *</label>
               <input
                 type="date"
                 value={holDate}
@@ -404,7 +508,20 @@ export default function HolidaysAndBackupPanel({
               />
             </div>
 
-            <div className="sm:col-span-5">
+            <div className="sm:col-span-3">
+              <label className="block font-bold text-slate-700 mb-1">
+                ถึงวันที่ (กรณีหลายวันติดกัน)
+              </label>
+              <input
+                type="date"
+                value={holEndDate}
+                min={holDate}
+                onChange={(e) => setHolEndDate(e.target.value)}
+                className="w-full px-3 py-2 rounded-lg border border-slate-300 bg-white focus:outline-none focus:ring-2 focus:ring-amber-500"
+              />
+            </div>
+
+            <div className="sm:col-span-6">
               <label className="block font-bold text-slate-700 mb-1">
                 ชื่อวันหยุด / กิจกรรมโรงเรียน *
               </label>
@@ -412,13 +529,43 @@ export default function HolidaysAndBackupPanel({
                 type="text"
                 value={holTitle}
                 onChange={(e) => setHolTitle(e.target.value)}
-                placeholder="เช่น วันกีฬาสี, สอบกลางภาค, วันพ่อแห่งชาติ"
+                placeholder="เช่น ทัศนศึกษา, เข้าค่ายลูกเสือ, วันกีฬาสี, สอบกลางภาค"
                 required
                 className="w-full px-3 py-2 rounded-lg border border-slate-300 bg-white focus:outline-none focus:ring-2 focus:ring-amber-500"
               />
             </div>
+          </div>
 
-            <div className="sm:col-span-4">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div>
+              <label className="block font-bold text-slate-700 mb-1">ห้องเรียนที่มีผล</label>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setHolTargetMode("all_school")}
+                  className={`flex-1 py-2 px-2.5 rounded-lg font-bold border transition-all ${
+                    holTargetMode === "all_school"
+                      ? "bg-sky-600 text-white border-sky-600"
+                      : "bg-white text-slate-600 border-slate-300 hover:bg-slate-100"
+                  }`}
+                >
+                  ทั้งโรงเรียน
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setHolTargetMode("specific_rooms")}
+                  className={`flex-1 py-2 px-2.5 rounded-lg font-bold border transition-all ${
+                    holTargetMode === "specific_rooms"
+                      ? "bg-sky-600 text-white border-sky-600"
+                      : "bg-white text-slate-600 border-slate-300 hover:bg-slate-100"
+                  }`}
+                >
+                  เฉพาะบางระดับชั้น / บางห้อง ({holClassroomIds.length})
+                </button>
+              </div>
+            </div>
+
+            <div>
               <label className="block font-bold text-slate-700 mb-1">ขอบเขตการงดสอน</label>
               <div className="flex items-center gap-2">
                 <button
@@ -446,6 +593,70 @@ export default function HolidaysAndBackupPanel({
               </div>
             </div>
           </div>
+
+          {holTargetMode === "specific_rooms" && (
+            <div className="p-3 rounded-xl bg-white border border-sky-200 space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="font-bold text-sky-900">
+                  เลือกห้องเรียนที่หยุดเช็คชื่อ (เลือกแล้ว {holClassroomIds.length} ห้อง):
+                </span>
+                {holClassroomIds.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setHolClassroomIds([])}
+                    className="text-[11px] font-semibold text-rose-600 hover:text-rose-800"
+                  >
+                    ล้างการเลือกทั้งหมด
+                  </button>
+                )}
+              </div>
+
+              <div className="space-y-1.5">
+                {gradesList.map((g) => {
+                  const gRooms = sortedClassrooms.filter((c) => c.grade === g);
+                  const allSelected =
+                    gRooms.length > 0 && gRooms.every((c) => holClassroomIds.includes(c.id));
+                  return (
+                    <div
+                      key={g}
+                      className="flex flex-wrap items-center gap-1.5 bg-slate-50 p-2 rounded-lg border border-slate-200/80"
+                    >
+                      <button
+                        type="button"
+                        onClick={() => toggleHolidayGrade(g)}
+                        className={`px-2.5 py-1 rounded-md text-[11px] font-bold border transition-all ${
+                          allSelected
+                            ? "bg-sky-600 text-white border-sky-600"
+                            : "bg-white text-slate-700 border-slate-300 hover:bg-sky-50"
+                        }`}
+                      >
+                        {allSelected ? `✓ ${g} ทั้งระดับ` : `+ ${g} ทั้งระดับ`}
+                      </button>
+                      <div className="flex flex-wrap gap-1.5">
+                        {gRooms.map((room) => {
+                          const active = holClassroomIds.includes(room.id);
+                          return (
+                            <button
+                              key={room.id}
+                              type="button"
+                              onClick={() => toggleHolidayClassroom(room.id)}
+                              className={`px-2.5 py-1 rounded-md text-[11px] font-semibold border transition-all ${
+                                active
+                                  ? "bg-teal-600 text-white border-teal-600 shadow-xs"
+                                  : "bg-white text-slate-600 border-slate-200 hover:bg-teal-50"
+                              }`}
+                            >
+                              {room.gradeRoom}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
 
           {holScope === "periods" && (
             <div className="space-y-1.5">
@@ -503,7 +714,8 @@ export default function HolidaysAndBackupPanel({
                 <tr>
                   <th className="py-2.5 px-3 w-36">วันที่</th>
                   <th className="py-2.5 px-3">ชื่อวันหยุด / กิจกรรม</th>
-                  <th className="py-2.5 px-3 w-36">ขอบเขต</th>
+                  <th className="py-2.5 px-3 w-44">ห้องเรียนที่มีผล</th>
+                  <th className="py-2.5 px-3 w-32">ขอบเขต</th>
                   <th className="py-2.5 px-3 text-center w-16">ลบ</th>
                 </tr>
               </thead>
@@ -516,6 +728,17 @@ export default function HolidaysAndBackupPanel({
                     <td className="py-2.5 px-3">
                       <div className="font-semibold text-slate-800">{h.title}</div>
                       {h.note && <div className="text-[11px] text-slate-400">{h.note}</div>}
+                    </td>
+                    <td className="py-2.5 px-3">
+                      {!h.classroomIds || h.classroomIds.length === 0 ? (
+                        <span className="px-2 py-0.5 rounded-full bg-slate-100 text-slate-700 border border-slate-200 font-bold text-[10px]">
+                          ทั้งโรงเรียน
+                        </span>
+                      ) : (
+                        <span className="inline-block px-2 py-0.5 rounded-lg bg-teal-50 text-teal-800 border border-teal-200 font-bold text-[10px] leading-snug">
+                          {formatHolidayRoomsLabel(h)}
+                        </span>
+                      )}
                     </td>
                     <td className="py-2.5 px-3 whitespace-nowrap">
                       {h.scope === "all_day" ? (
